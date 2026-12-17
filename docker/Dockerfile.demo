@@ -1,0 +1,61 @@
+# Headless demo image for ChoiRbot (RAL 2021), ROS 2 Foxy + Gazebo 11.
+#
+# Build (from the repository root):
+#   docker build -f docker/Dockerfile.demo -t osrr/opt4smart__choirbot:demo .
+# Run all four paper examples headless (containment, distributed MPC, formation control
+# and dynamic task assignment with TurtleBot3 robots in gzserver):
+#   docker run --rm -e ROS_DOMAIN_ID=56 osrr/opt4smart__choirbot:demo
+# Run one scenario only (containment | mpc | formationcontrol | taskassignment):
+#   docker run --rm -e ROS_DOMAIN_ID=56 -e DEMO_SCENARIOS=mpc osrr/opt4smart__choirbot:demo
+# Keep the CSV trajectories / logs:
+#   docker run --rm -e ROS_DOMAIN_ID=56 -e DEMO_OUT_DIR=/out -v "$PWD/out:/out" osrr/opt4smart__choirbot:demo
+# The last line is "[demo] RESULT: PASS" (exit code 0) or "[demo] RESULT: FAIL" (exit code 1).
+#
+# The upstream Dockerfile (tiryoh/ros2-desktop-vnc:foxy, VNC desktop, installs every
+# ros-foxy-gazebo-* package including debug symbols) is kept untouched; this image installs
+# only what the examples need, on the official OSRF Foxy image.
+FROM osrf/ros:foxy-desktop
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+ENV DEBIAN_FRONTEND=noninteractive
+
+# The ROS apt key shipped in old Foxy images has expired: refresh it before apt-get update.
+RUN rm -f /etc/apt/sources.list.d/ros2*.list /usr/share/keyrings/ros-archive-keyring.gpg \
+ && apt-get -o Acquire::Check-Valid-Until=false -o Acquire::AllowInsecureRepositories=true update -qq \
+ && apt-get install -y -q --no-install-recommends --allow-unauthenticated curl ca-certificates \
+ && curl -sSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key -o /usr/share/keyrings/ros-archive-keyring.gpg \
+ && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros2/ubuntu focal main" \
+    > /etc/apt/sources.list.d/ros2.list \
+ && apt-get update -qq \
+ && apt-get install -y -q --no-install-recommends \
+    python3-pip \
+    python3-mpi4py \
+    ros-foxy-gazebo-ros-pkgs \
+ && rm -rf /var/lib/apt/lists/*
+
+# Python dependencies (requirements.txt, requirements_disropt.txt) pinned to versions that
+# still support Python 3.8; disropt itself is installed with --no-deps as upstream does
+# (its mpi4py dependency comes from apt: python3-mpi4py). colcon-core from the ROS apt repo
+# needs importlib_metadata.EntryPoints, missing from Ubuntu 20.04's python3-importlib-metadata
+# 1.5 (the same error breaks the upstream Dockerfile): install a newer one with pip, and pin
+# setuptools to 58.2.0 (newer ones, pulled in by the pip installs, break ament_python builds).
+RUN pip3 install --no-cache-dir \
+    "numpy==1.23.5" "scipy==1.10.1" "dill==0.3.8" "recordclass==0.21.1" \
+    "autograd==1.6.2" "cvxopt==1.3.2" "cvxpy==1.3.4" "osqp==0.6.7" "ecos==2.0.13" "scs==3.2.4" \
+ && pip3 install --no-cache-dir --no-deps "disropt==0.1.9" \
+ && pip3 install --no-cache-dir "importlib-metadata==6.7.0" "setuptools==58.2.0"
+
+RUN useradd -m -s /bin/bash -u 1000 choirbot
+USER choirbot
+WORKDIR /home/choirbot/ws
+COPY --chown=choirbot:choirbot choirbot src/choirbot
+COPY --chown=choirbot:choirbot choirbot_interfaces src/choirbot_interfaces
+COPY --chown=choirbot:choirbot choirbot_examples src/choirbot_examples
+COPY --chown=choirbot:choirbot docker/demo /home/choirbot/demo
+ENV MAKEFLAGS=-j3
+RUN source /opt/ros/foxy/setup.bash \
+ && colcon build --parallel-workers 3 --event-handlers console_direct-
+
+ENV GAZEBO_MODEL_DATABASE_URI="" \
+    DEMO_SCENARIOS="containment mpc formationcontrol taskassignment"
+CMD ["bash", "/home/choirbot/demo/run_demo.sh"]
